@@ -87,7 +87,7 @@ images:
   caddy: ghcr.io/morzecrew/caddy:2.11.7@sha256:fa5515ca8c92cfc1731a518da984834ff5fceb8bf3380bf453a60f9710d47c9f
   backend: ghcr.io/morzecrew/bi-backend:main@sha256:1c953ccfaabfb65a9600412ad314b0662d55f4181c7ee125994224def79ddf90
   migrations: ghcr.io/morzecrew/bi-migrations:main@sha256:77f4321c5cdb03c893f4a811c3f17b26b70c245abf8e33be76e829ca206fad64
-  frontend: ghcr.io/morzecrew/bi-frontend:main@sha256:d56c3d007c2618e3730f114177518f137a829c3e5767a30a9bcd1dd5c13da623
+  frontend: ghcr.io/morzecrew/bi-frontend:main@sha256:3497aba485e4c9e7182a72a3680df0a82a53b475b2cd07175e501967dcf36bf9
 secrets:
   source: /etc/bi/secrets.sops.yaml
   render_to: /run/bi/secrets

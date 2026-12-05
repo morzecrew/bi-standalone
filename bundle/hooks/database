@@ -1,0 +1,163 @@
+#!/bin/sh
+# The database's backup and restore, one hook branching on BI_PHASE: a backup
+# dumps it with pg_dump, a restore loads that dump into an empty database.
+#
+# A dump holds the data and none of the cluster's files, so none of the WAL
+# Postgres keeps for itself, and it loads into a later Postgres too.
+# postgres-data is excluded from morzer's volume capture: these are the only
+# copy of the database a backup holds.
+#
+# Two artifacts, each named with "db", which morzer files as the database:
+# - bi.dump: `pg_dump -Fc` of `bi`, the one database the system uses. Each
+#   workspace's bronze and its lake's catalog are schemas inside it.
+# - roles.sql: the workspaces' reader roles, `t<id>_reader`, as pg_dumpall
+#   writes them. Roles are the cluster's, not a database's, so the dump does not
+#   carry them, and its grants to them fail without them. The postgres role is
+#   left out: its password is the rendered secret's, and the backup's would lock
+#   every service out after a rotation, since a restore runs no db-password.
+set -eu
+
+project=${BI_COMPOSE_PROJECT:-bi}
+dir=${BI_BACKUP_DIR:?BI_BACKUP_DIR is required}
+fd=${BI_RESULT_FD:-3}
+
+fail() {
+	printf 'database: %s\n' "$1" >&2
+	printf '{"message":"%s"}' "$1" >&"${fd}"
+	exit 1
+}
+
+phase=${BI_PHASE:?BI_PHASE is required}
+case "${phase}" in
+	backup | restore) ;;
+	*) fail "runs in the backup and restore phases, not ${phase}" ;;
+esac
+
+if [ "${BI_DRY_RUN:-0}" = 1 ]; then
+	printf '{"message":"a dry run: no %s of the bi database","skipped":true}' "${phase}" >&"${fd}"
+	exit 0
+fi
+
+# A backup taken before this hook holds the postgres-data volume itself, which
+# morzer has already put back by now. There is nothing for the hook to load.
+if [ "${phase}" = restore ] && [ ! -e "${dir}/bi.dump" ]; then
+	printf '{"message":"the backup holds the postgres-data volume, restored as captured, and no dump","skipped":true}' >&"${fd}"
+	exit 2
+fi
+
+# The project's postgres if it runs, by the labels Compose puts on it. A backup
+# runs against a stack that is up, unless the operator stopped it; a restore
+# runs after morzer has removed every container.
+if ! pg=$(
+	docker ps --quiet \
+		--filter "label=com.docker.compose.project=${project}" \
+		--filter label=com.docker.compose.service=postgres
+); then
+	fail "docker ps did not answer"
+fi
+pg=$(printf '%s\n' "${pg}" | sed -n '1p')
+
+# Otherwise a server of our own, from the release's postgres image over the
+# project's volume, removed when this hook exits. On an empty volume it
+# initialises the cluster as the service would. The name is fixed, so one left
+# by a hook that was killed is removed rather than run beside: two servers on
+# one volume corrupt it.
+throwaway=
+cleanup() {
+	[ -z "${throwaway}" ] || docker stop --time 120 "${throwaway}" >/dev/null 2>&1 || :
+}
+trap cleanup EXIT
+trap 'exit 143' HUP INT TERM
+
+if [ -z "${pg}" ]; then
+	if ! volume=$(
+		docker volume ls --quiet \
+			--filter "label=com.docker.compose.project=${project}" \
+			--filter label=com.docker.compose.volume=postgres-data
+	); then
+		fail "docker volume ls did not answer"
+	fi
+	[ -n "${volume}" ] || fail "the ${project} project has no postgres-data volume; apply the release first"
+	release=${BI_RELEASE_DIR:?BI_RELEASE_DIR is required}
+	image=$(awk '/^images:/ { on = 1; next } on && /^[^ #]/ { exit } on && $1 == "postgres:" { print $2; exit }' "${release}/manifest.yaml")
+	[ -n "${image}" ] || fail "the release's manifest.yaml pins no postgres image"
+	secret=${BI_SECRETS_DIR:?BI_SECRETS_DIR is required}/postgres_password
+	[ -s "${secret}" ] || fail "no rendered postgres_password; apply the release first"
+
+	throwaway=${project}-database-hook
+	docker rm --force "${throwaway}" >/dev/null 2>&1 || :
+	if ! docker run --detach --rm --name "${throwaway}" --network none \
+		--env POSTGRES_USER=postgres \
+		--env POSTGRES_DB=bi \
+		--env POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password \
+		--mount "type=volume,source=${volume},target=/var/lib/postgresql" \
+		--mount "type=bind,source=${secret},target=/run/secrets/postgres_password,readonly" \
+		"${image}" >/dev/null; then
+		fail "could not start postgres from ${image} over ${volume}"
+	fi
+	pg=${throwaway}
+fi
+
+# Over TCP: the image's entrypoint runs initdb behind a server on the socket
+# alone, and only the final server listens on 127.0.0.1.
+waited=0
+until docker exec "${pg}" pg_isready --quiet --host=127.0.0.1 --username=postgres; do
+	[ "${waited}" -lt 120 ] || fail "postgres did not answer pg_isready within 120s"
+	sleep 1
+	waited=$((waited + 1))
+done
+
+# The readers, by the pattern bi-backend names them with and its reset drops.
+readers='t[0-9a-f]{32}_reader'
+
+if [ "${phase}" = backup ]; then
+	if ! schema=$(docker exec "${pg}" psql -U postgres -d bi -tAc \
+		'select max(version::int) from flyway_schema_history where success and version is not null'); then
+		fail "psql could not read the schema version"
+	fi
+	case "${schema}" in
+		'' | *[!0-9]*) fail "the database schema version is not a number" ;;
+	esac
+
+	if ! roles=$(docker exec "${pg}" pg_dumpall -U postgres --roles-only); then
+		fail "pg_dumpall could not read the roles"
+	fi
+	# A role's CREATE and its ALTER, which carries its attributes and password
+	# verifier. grep exits 1 for a system with no workspace yet.
+	printf '%s\n' "${roles}" | grep -E "^(CREATE|ALTER) ROLE ${readers}[ ;]" >"${dir}/roles.sql" \
+		|| [ $? -eq 1 ] || fail "could not write roles.sql"
+
+	if ! docker exec "${pg}" pg_dump -U postgres -d bi -Fc >"${dir}/bi.dump"; then
+		fail "pg_dump could not dump the bi database"
+	fi
+
+	printf '{"message":"dumped the bi database at schema %s and %s reader role(s)","schema_version":%s,"artifacts":[{"name":"db","path":"bi.dump"},{"name":"db-roles","path":"roles.sql"}]}' \
+		"${schema}" "$(grep -c '^CREATE ROLE' "${dir}/roles.sql" || :)" "${schema}" >&"${fd}"
+	exit 0
+fi
+
+[ -e "${dir}/roles.sql" ] || fail "the backup has a dump but no roles.sql"
+
+# Everything the backup does not hold goes first, as the reset task drops it:
+# the database, with any workspace made since, and every reader role, whose
+# grants went with the database. Then the backup's readers, before the dump's
+# grants to them. FORCE ends any session left; the services are down.
+if ! {
+	cat <<SQL
+DROP DATABASE IF EXISTS bi WITH (FORCE);
+SELECT format('DROP ROLE %I', rolname) FROM pg_roles WHERE rolname ~ '^${readers}\$' \gexec
+SQL
+	cat "${dir}/roles.sql"
+} | docker exec --interactive "${pg}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 --quiet; then
+	fail "psql could not replace the database and the reader roles"
+fi
+
+# --create makes bi as the dump describes it, its extensions and settings with
+# it, so the restore needs no database to exist.
+if ! docker exec --interactive "${pg}" \
+	pg_restore -U postgres -d postgres --create --exit-on-error <"${dir}/bi.dump"; then
+	fail "pg_restore could not load the dump"
+fi
+
+printf '{"message":"restored the bi database and %s reader role(s)"}' \
+	"$(grep -c '^CREATE ROLE' "${dir}/roles.sql" || :)" >&"${fd}"

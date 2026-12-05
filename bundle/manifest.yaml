@@ -123,6 +123,18 @@ operations:
     kind: hook
     command: ["hooks/smoke-test"]
     timeout: 5m
+  # The database as a pg_dump and its workspaces' reader roles, one hook for
+  # both by BI_PHASE; postgres-data itself is excluded below. A restore drops
+  # the database and the readers and loads the backup's, so nothing made since
+  # the backup is left beside them.
+  backup:
+    kind: hook
+    command: ["hooks/database"]
+    timeout: 1h
+  restore:
+    kind: hook
+    command: ["hooks/database"]
+    timeout: 2h
 # What an operator runs by name with `morzer task run`, through the backend
 # image's entrypoint, which loads the `*_FILE` secrets. `seed` runs a service
 # behind the Compose profile `demo`, which starts the source emulators beside
@@ -146,9 +158,15 @@ tasks:
     timeout: 20m
 backup:
   volumes:
-    postgres-data: {consistency: cold}
-    # The workspaces' lakes, whose catalogs are in postgres-data: both cold, so
-    # a restore brings back files and catalogs from the same moment.
+    # The backup hook's dump stands for it: a copy of the cluster's files
+    # carries the WAL Postgres keeps for reuse, up to max_wal_size, which a
+    # dump leaves out.
+    postgres-data: {consistency: exclude}
+    # The workspaces' lakes, whose catalogs are in the dump. Copied cold just
+    # after it: DuckLake keeps a file for an hour after its catalog stops
+    # needing it (bi-backend's RETAINED), so every file the dump's catalogs
+    # name is still here. Not left out as rebuildable: the worker rebuilds a
+    # lake whose catalog names no gold, and a restored catalog names it.
     lake-data: {consistency: cold}
     # Certificates and ACME state, written once and read back.
     edge-data: {consistency: hot}
